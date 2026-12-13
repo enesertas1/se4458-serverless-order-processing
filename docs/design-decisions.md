@@ -194,9 +194,25 @@ assignment:
   - **In the payment step:**
     - `PaymentPermanentError` releases the stock and rejects the order with `PAYMENT_DECLINED`.
     - `PaymentTemporaryError` that is still failing after 3 retries releases the stock and rejects the order with `PAYMENT_UNAVAILABLE`.
-    - **Any other error** ends in `Order.PaymentOutcomeUnknown` **without** compensation. We cannot know whether money was taken, so releasing stock blindly could sell goods that were already paid for. The order stays `RESERVED`/`PAID` and is visible for reconciliation.
+    - **Any other error** means the payment outcome is **unknown**: the money may or may not have been taken. It is resolved in three layers:
+      1. **Idempotent retry:** `States.Timeout` and `Lambda.Unknown` are retried. This is safe because the payment is idempotent per `orderId`: if the earlier attempt charged the customer, the retry returns that payment instead of charging again.
+      2. **Status check:** if the error persists, `CheckPaymentStatus` reads the recorded outcome, and the `ResolvePaymentOutcome` Choice decides:
+         - `SUCCEEDED`: money was taken, so the workflow continues to `FinalizeOrder` and **never compensates**.
+         - `FAILED`: stock is released and the order rejected with `PAYMENT_DECLINED`.
+         - `PENDING` / `NONE` (no successful charge recorded): stock is released and the order rejected with `PAYMENT_UNAVAILABLE`.
+      3. **Last resort:** if even the status check fails, the workflow ends in `Order.PaymentOutcomeUnknown` without compensation. The order stays visible for manual reconciliation.
   - **After payment:** forward recovery only (A5).
-- **Reason:** Compensate only when the outcome is known. This follows the saga principle of compensating completed steps, not unknown ones.
+- **Reason:** Compensate only when the outcome is known. This follows the saga principle of compensating completed steps, not unknown ones. Blindly releasing stock could sell goods that were already paid for; blindly refunding could refund money that was never taken.
+- **Implementation:**
+  - `statemachines/order-processing.asl.json`: `ProcessPayment` retries, `CheckPaymentStatus`, `ResolvePaymentOutcome` and `PaymentNotTaken`.
+  - `src/functions/check-payment-status`.
+  - Tested by injecting crashes before and after the charge (`tests/integration/workflow-simulation.test.mjs`).
+- **Limitations and real-world note:**
+  - In this project the `payments` table is the source of truth, because the gateway is simulated and its decision is written atomically with the order status.
+  - With a real provider, `CheckPaymentStatus` would call the provider's "retrieve payment" API using the `orderId` as idempotency key, since a crash between the gateway's approval and our database write is possible there.
+- **Alternatives documented but not implemented:**
+  - A scheduled reconciliation job that finds orders stuck in `RESERVED`/`PAID` and applies the same decision.
+  - Reservation expiry (hold TTL), which needs a refund path for late successful payments.
 
 ### D17. Local verification of the workflow definitions
 

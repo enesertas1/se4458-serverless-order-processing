@@ -3,7 +3,7 @@
 // workflow definitions end to end against the real function code and an
 // embedded PostgreSQL, before anything is deployed.
 //
-// Supported: Task, Choice, Parallel, Map (inline), Succeed, Fail; Arguments,
+// Supported: Task, Pass, Choice, Parallel, Map (inline), Succeed, Fail; Arguments,
 // Output, Assign, Retry (error matching and attempt counting, no waiting),
 // Catch (with Assign/Output), $states.input / result / errorOutput / context.
 //
@@ -94,6 +94,13 @@ export class AslSimulator {
 
       case 'Fail':
         throw new WorkflowFailed(await evaluate(state.Error, scope()), await evaluate(state.Cause ?? '', scope()));
+
+      case 'Pass': {
+        const assigns = state.Assign ? await evaluate(state.Assign, scope()) : {};
+        const output = state.Output !== undefined ? await evaluate(state.Output, scope()) : input;
+        Object.assign(vars, assigns);
+        return state.End ? { end: true, output } : { next: state.Next, output };
+      }
 
       case 'Choice': {
         for (const rule of state.Choices) {

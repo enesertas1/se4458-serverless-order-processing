@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { calculateTotal } from '../../src/functions/calculate-total/index.mjs';
+import { checkPaymentStatus } from '../../src/functions/check-payment-status/index.mjs';
 import { checkCustomer } from '../../src/functions/check-customer/index.mjs';
 import { checkItem } from '../../src/functions/check-item/index.mjs';
 import { finalizeOrder } from '../../src/functions/finalize-order/index.mjs';
@@ -30,11 +31,16 @@ const orderFile = (name) => readFileSync(new URL(`events/orders/${name}`, repo),
 let t;
 let s3; // in-memory S3: key -> text
 let executions;
+let paymentFault; // optional fault injection for the payment Lambda (D16 tests)
 beforeEach(async () => {
   t = await createTestDb();
   s3 = new Map();
   executions = 0;
+  paymentFault = null;
 });
+
+/** Simulates a Lambda runtime failure, e.g. the function process crashed. */
+const crash = (name) => Object.assign(new Error(`Simulated ${name}`), { name });
 afterEach(async () => { await t.close(); });
 
 function orderWorkflow() {
@@ -50,7 +56,18 @@ function orderWorkflow() {
     CheckItem: (p) => checkItem(db, p),
     ReserveInventory: (p) => reserveInventory(db, p),
     CalculateTotal: async (p) => calculateTotal(p),
-    ProcessPayment: (p) => processPayment(db, p),
+    ProcessPayment: async (p) => {
+      // Fault injection: 'crash-before' fails before charging; 'crash-after' charges,
+      // records the payment, then fails before returning (the dangerous case).
+      // `times` limits how many calls fail (to test retries).
+      if (paymentFault && paymentFault.times > 0) {
+        paymentFault.times -= 1;
+        if (paymentFault.when === 'after') await processPayment(db, p);
+        throw crash(paymentFault.error);
+      }
+      return processPayment(db, p);
+    },
+    CheckPaymentStatus: (p) => checkPaymentStatus(db, p),
     FinalizeOrder: (p) => finalizeOrder(db, p),
     ReleaseInventory: (p) => releaseInventory(db, p),
     RejectOrder: (p) => rejectOrder(db, p),
@@ -177,6 +194,35 @@ describe('order processing workflow (statemachines/order-processing.asl.json)', 
     const { rows } = await t.admin(`SELECT status, attempts FROM payments WHERE order_id = 'ORD-1013'`);
     assert.deepEqual(rows[0], { status: 'FAILED', attempts: 4 });
     assert.equal((await t.product('P100')).reserved_quantity, 0);
+  });
+
+  it('D16 option 2: payment Lambda times out after charging -> idempotent retry returns the existing payment', async () => {
+    paymentFault = { when: 'after', error: 'States.Timeout', times: 1 };
+    const run = await upload('t01-valid-order.json');
+    assert.equal(run.status, 'SUCCEEDED', run.cause);
+    assert.ok(run.trace.includes('  retry States.Timeout'));
+    assert.ok(!run.trace.includes('CheckPaymentStatus'), 'retry alone resolved it');
+    const { rows } = await t.admin(`SELECT status, attempts FROM payments WHERE order_id = 'ORD-1001'`);
+    assert.deepEqual(rows[0], { status: 'SUCCEEDED', attempts: 1 }, 'charged exactly once');
+  });
+
+  it('D16 option 3: payment charged but Lambda crashed -> status check finds SUCCEEDED -> order confirmed', async () => {
+    paymentFault = { when: 'after', error: 'Runtime.ExitError', times: 1 };
+    const run = await upload('t01-valid-order.json');
+    assert.equal(run.status, 'SUCCEEDED', run.cause);
+    assert.ok(run.trace.includes('CheckPaymentStatus'));
+    assert.ok(!run.trace.includes('ReleaseInventory'), 'no compensation when money was taken');
+    assert.equal(run.output.status, 'CONFIRMED');
+    assert.equal((await t.product('P100')).stock_quantity, 48);
+  });
+
+  it('D16 option 3: Lambda crashed before charging -> status check finds no payment -> released and rejected', async () => {
+    paymentFault = { when: 'before', error: 'Runtime.ExitError', times: 1 };
+    const run = await upload('t01-valid-order.json');
+    assert.equal(run.error, 'Order.PAYMENT_UNAVAILABLE');
+    assert.ok(run.trace.includes('PaymentNotTaken'));
+    assert.equal((await t.product('P100')).reserved_quantity, 0);
+    assert.equal((await t.order('ORD-1001')).status, 'REJECTED');
   });
 
   it('A1: malformed file fails as Order.MalformedFile and is not persisted', async () => {
