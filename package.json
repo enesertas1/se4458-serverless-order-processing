@@ -1,0 +1,16 @@
+{
+  "name": "se4458-serverless-order-processing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Serverless order processing with AWS Step Functions, Lambda, EventBridge, S3 and RDS PostgreSQL (SE 4458 Assignment 3)",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test:db": "node tests/db/schema.test.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3"
+  }
+}

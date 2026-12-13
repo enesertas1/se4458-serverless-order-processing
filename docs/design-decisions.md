@@ -106,15 +106,17 @@ assignment:
   - The repository naturally contains the required artifacts: ASL JSON, EventBridge rule configuration, Scheduler configuration and deployment instructions.
 - **Limitations:** There is a learning curve; the template is built incrementally.
 
-### D8. Region: eu-west-1 (Ireland)
+### D8. Region: eu-north-1 (Stockholm)
 
-- **Decision:** Deploy to **eu-west-1**.
-- **Reason:** Step Functions quotas are higher in the large regions (US East (N. Virginia), US West (Oregon) and Europe (Ireland)) than in the other regions:
-  - StartExecution token bucket: 1,300 with a refill of 300/s, versus 800 with a refill of 150/s.
-  - State transitions: 5,000/s, versus 800/s.
+- **Scenario:** We initially preferred eu-west-1 (Ireland) because Step Functions quotas are higher in the large regions (US East (N. Virginia), US West (Oregon), Europe (Ireland)). The account was created with AWS's new sign-up experience, which places the project in a home Region chosen from the contact address.
+- **Decision:** Deploy to the project's home Region, **eu-north-1 (Stockholm)**. All services used by the system are available there.
+- **Consequence for scale:** Stockholm uses the lower "other regions" Step Functions quotas:
+  - StartExecution token bucket: 800 with a refill of 150/s (large regions: 1,300 / 300/s).
+  - State transitions: 800/s (large regions: 5,000/s).
 
-  100,000 orders/hour ≈ 28 orders/s ≈ 600–700 transitions/s, which is close to the smaller-region limit.
-- **Limitations:** These are soft quotas and can be raised on request. The values should be verified on the account's Service Quotas page.
+  100,000 orders/hour ≈ 28 orders/s ≈ 600–700 transitions/s, which is close to the 800/s limit. This is a concrete bottleneck discussed in the scalability answer.
+- **Mitigations (not needed at demo scale):** request a quota increase (these are soft quotas), move to a large region, buffer with SQS, or move high-volume steps to Express (see D1).
+- **Limitations:** Quota values must be verified on the account's Service Quotas page once the account is active.
 
 ### D9. Query language: JSONata
 
@@ -179,6 +181,8 @@ assignment:
   - `report_reader` can only `SELECT` from the view `v_order_report`. The view has no customer personal data.
 - The report file is written to S3 by the Step Functions S3 integration, not by the Lambda, so the reporting Lambda has no S3 permission at all.
 - There is no internet egress (no NAT), and an S3 endpoint policy limits access to the project buckets.
+- No long-lived AWS access keys exist anywhere. The developer machine uses `aws login`, which issues temporary credentials that expire automatically.
+- The grants are verified by an automated test (`npm run test:db`). For example, `order_app` gets "permission denied" when it tries to change a price or delete an order.
 
 ### D15. Event filtering for the S3 trigger
 
