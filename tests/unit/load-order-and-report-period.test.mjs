@@ -16,6 +16,12 @@ describe('loadOrder / parseOrderFile', () => {
     const r = parseOrderFile(JSON.stringify({ orderId: 'ORD-5', items: 'oops' }));
     assert.equal(r.orderId, 'ORD-5');
     assert.equal(r.customerId, null);
+    assert.equal(r.notificationScenario, 'SUCCESS');
+  });
+
+  it('passes the notification test hook through, defaulting to SUCCESS', () => {
+    assert.equal(parseOrderFile('{"orderId":"ORD-1","notificationScenario":"FAIL"}').notificationScenario, 'FAIL');
+    assert.equal(parseOrderFile('{"orderId":"ORD-1","notificationScenario":"maybe"}').notificationScenario, 'SUCCESS');
   });
 
   it('rejects files that cannot be tracked: bad JSON, non-object, no orderId', () => {

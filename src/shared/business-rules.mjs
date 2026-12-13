@@ -31,6 +31,9 @@ export const REJECTION_REASONS = Object.freeze({
   OUT_OF_STOCK: 'OUT_OF_STOCK',
   PAYMENT_DECLINED: 'PAYMENT_DECLINED',
   PAYMENT_UNAVAILABLE: 'PAYMENT_UNAVAILABLE',
+  // A technical failure after stock was reserved but before payment was attempted:
+  // the stock is released and the order rejected instead of holding stock forever.
+  PROCESSING_ERROR: 'PROCESSING_ERROR',
 });
 
 // Money rules, in integer cents.

@@ -1,0 +1,73 @@
+{
+  "Comment": "Scheduled reporting workflow (Express). Triggered by EventBridge Scheduler. Input: {scheduledTime, periodMinutes, utcOffsetMinutes}.",
+  "QueryLanguage": "JSONata",
+  "StartAt": "GenerateReport",
+  "TimeoutSeconds": 120,
+  "States": {
+    "GenerateReport": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${GenerateReportFunctionArn}",
+        "Payload": "{% $states.input %}"
+      },
+      "TimeoutSeconds": 30,
+      "Comment": "Aggregate final orders of the period from v_order_report (read-only role).",
+      "Output": "{% $states.result.Payload %}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 4,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        },
+        {
+          "ErrorEquals": [
+            "TransientDbError"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "SaveReport"
+    },
+    "SaveReport": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Comment": "Step Functions writes the report itself, so the reporting Lambda needs no S3 permission (D14).",
+      "Arguments": {
+        "Bucket": "${ReportsBucketName}",
+        "Key": "{% $states.input.reportKey %}",
+        "Body": "{% $string($states.input.report) %}",
+        "ContentType": "application/json"
+      },
+      "Output": {
+        "reportKey": "{% $states.input.reportKey %}",
+        "report": "{% $states.input.report %}"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "ReportStored"
+    },
+    "ReportStored": {
+      "Type": "Succeed"
+    }
+  }
+}

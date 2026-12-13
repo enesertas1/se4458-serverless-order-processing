@@ -166,9 +166,42 @@ assignment:
 
 ### D13. Rejections end in Fail states with specific error names
 
-- **Decision:** Business rejections end in a Fail state with errors such as `Order.Invalid`, `Order.CustomerBlocked`, `Order.OutOfStock` and `Order.PaymentDeclined`. Technical failures use different names.
+- **Decision:** Business rejections end in the `OrderRejected` Fail state. Its error name is built from the stored rejection reason, for example:
+  - `Order.INVALID_ORDER`
+  - `Order.UNKNOWN_CUSTOMER`
+  - `Order.CUSTOMER_BLOCKED`
+  - `Order.UNKNOWN_PRODUCT`
+  - `Order.OUT_OF_STOCK`
+  - `Order.PAYMENT_DECLINED`
+  - `Order.PAYMENT_UNAVAILABLE`
+  - `Order.PROCESSING_ERROR`
+
+  Technical failures end in their own Fail states:
+  - `Order.MalformedFile`
+  - `Order.PaymentOutcomeUnknown`
+  - `Order.FinalizationFailed`
+  - `Order.CompensationFailed`
+  - `Order.RejectionFailed`
 - **Reason:** The console shows at a glance which rule rejected the order, and successful and unsuccessful executions can be demonstrated clearly.
-- **Limitations:** The CloudWatch `ExecutionsFailed` metric also counts business rejections. Operational alarms must filter on error name.
+- **Limitations:** The CloudWatch `ExecutionsFailed` metric also counts business rejections. Operational alarms must filter on error name (for example, alarm only on the technical failure names).
+
+### D16. Error handling after stock is reserved
+
+- **Scenario:** A technical failure (not a business rule) can happen at any step. Which failures should trigger compensation?
+- **Decision:**
+  - **Before reservation:** after retries, a technical failure in the parallel checks rejects the order with `PROCESSING_ERROR`. No stock is held.
+  - **After reservation, before payment** (reservation or total calculation fails unexpectedly): stock is released and the order is rejected with `PROCESSING_ERROR`. Stock is never held by a dead workflow.
+  - **In the payment step:**
+    - `PaymentPermanentError` releases the stock and rejects the order with `PAYMENT_DECLINED`.
+    - `PaymentTemporaryError` that is still failing after 3 retries releases the stock and rejects the order with `PAYMENT_UNAVAILABLE`.
+    - **Any other error** ends in `Order.PaymentOutcomeUnknown` **without** compensation. We cannot know whether money was taken, so releasing stock blindly could sell goods that were already paid for. The order stays `RESERVED`/`PAID` and is visible for reconciliation.
+  - **After payment:** forward recovery only (A5).
+- **Reason:** Compensate only when the outcome is known. This follows the saga principle of compensating completed steps, not unknown ones.
+
+### D17. Local verification of the workflow definitions
+
+- **Decision:** The test suite includes a small interpreter for the subset of ASL/JSONata that we use (`tests/helpers/asl-simulator.mjs`). It runs the **real** `statemachines/*.asl.json` files against the real function code and an embedded PostgreSQL, so every mandatory scenario (T1–T11) is exercised before deployment.
+- **Limitations:** The simulator does not model timeouts, retry delays, quotas or IAM. The deployed workflow on AWS remains the final verification, and those results are recorded in the test results section.
 
 ### D14. Least privilege and defense in depth
 

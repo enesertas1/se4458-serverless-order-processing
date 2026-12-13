@@ -1,0 +1,28 @@
+{
+  "version": "0",
+  "id": "00000000-0000-0000-0000-000000000000",
+  "detail-type": "Object Created",
+  "source": "aws.s3",
+  "account": "123456789012",
+  "time": "2026-12-14T12:00:00Z",
+  "region": "eu-north-1",
+  "resources": [
+    "arn:aws:s3:::ORDERS_BUCKET"
+  ],
+  "detail": {
+    "version": "0",
+    "bucket": {
+      "name": "ORDERS_BUCKET"
+    },
+    "object": {
+      "key": "orders/incoming/t01-valid-order.json",
+      "size": 210,
+      "etag": "example",
+      "sequencer": "0000000000000000"
+    },
+    "request-id": "EXAMPLE",
+    "requester": "123456789012",
+    "source-ip-address": "203.0.113.10",
+    "reason": "PutObject"
+  }
+}

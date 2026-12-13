@@ -8,8 +8,10 @@
 // Everything else (wrong field values) is left to validateOrder, so that the
 // rejection can be persisted with its reasons.
 //
-// Input (from the EventBridge S3 event): { "bucket": "orders-bucket", "key": "orders/incoming/ord-1001.json" }
-// Output: { "order": { ...raw order... }, "orderId": "ORD-1001", "customerId": "CUST-101" }
+// Input (from the state machine, taken from the EventBridge S3 event):
+//         { "bucket": "orders-bucket", "key": "orders/incoming/ord-1001.json" }
+// Output: { "order": { ...raw order... }, "orderId": "ORD-1001", "customerId": "CUST-101",
+//           "notificationScenario": "SUCCESS" }
 
 import { MalformedOrderFileError } from '../../shared/errors.mjs';
 import { log } from '../../shared/logger.mjs';
@@ -34,10 +36,14 @@ export function parseOrderFile(text) {
   if (typeof order.orderId !== 'string' || order.orderId.length === 0 || order.orderId.length > 64) {
     throw new MalformedOrderFileError('Order file has no usable orderId (needed as the idempotency key)');
   }
+  // Every field is always present (null instead of missing), so the state
+  // machine's JSONata expressions never evaluate to "undefined".
   return {
     order,
     orderId: order.orderId,
     customerId: typeof order.customerId === 'string' ? order.customerId : null,
+    // Needed even for invalid orders, because rejected orders are notified too.
+    notificationScenario: order.notificationScenario === 'FAIL' ? 'FAIL' : 'SUCCESS',
   };
 }
 
