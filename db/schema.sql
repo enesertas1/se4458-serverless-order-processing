@@ -142,6 +142,7 @@ CREATE TABLE notifications (
 CREATE VIEW v_order_report AS
 SELECT order_id,
        status,
+       rejection_reason,
        total_amount,
        processed_at
 FROM   orders

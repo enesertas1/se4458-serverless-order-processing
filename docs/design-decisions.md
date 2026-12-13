@@ -238,7 +238,8 @@ assignment:
 - **Decision:**
   - The simulated payment Lambda throws `PaymentTemporaryError` (gateway timeout or unavailable) or `PaymentPermanentError` (card declined, insufficient funds).
   - Temporary errors are retried 3 times with exponential backoff and jitter. If retries are exhausted, the failure is treated as permanent.
-  - Simulation is controlled by an optional order field `paymentScenario`: `SUCCESS` (default), `TEMP_FAIL_ONCE`, `TEMP_FAIL_ALWAYS` or `PERMANENT_FAIL`. `TEMP_FAIL_ONCE` uses the state's retry count, so the first attempt fails and the retry succeeds.
+  - Simulation is controlled by an optional order field `paymentScenario`: `SUCCESS` (default), `TEMP_FAIL_ONCE`, `TEMP_FAIL_ALWAYS` or `PERMANENT_FAIL`. `TEMP_FAIL_ONCE` uses the attempt counter stored in `payments.attempts`, so the first attempt fails and the retry succeeds. The stored counter also serves as evidence of the retries in the demo.
+  - A payment that never succeeded because retries ran out stays `PENDING` until `rejectOrder` closes it as `FAILED` in the same transaction that rejects the order.
 - **Reason:** The assignment allows extending the order structure and simulating payment.
 - **Limitations:** In a real gateway, the distinction would come from the provider's error codes.
 

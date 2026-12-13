@@ -8,6 +8,7 @@
 //   - If stock is still reserved, the order cannot be rejected: the workflow must
 //     run releaseInventory first. This keeps stock and order status consistent.
 //   - Idempotent: rejecting an already rejected order returns the stored result.
+//   - A payment left PENDING (temporary failures until retries ran out) is closed as FAILED.
 //
 // Input:  { "orderId": "ORD-1001", "reason": "CUSTOMER_BLOCKED" }
 // Output: { "orderId": "ORD-1001", "status": "REJECTED", "reason": "CUSTOMER_BLOCKED",
@@ -61,6 +62,14 @@ export async function rejectOrder(db, { orderId, reason } = {}) {
       }
       throw new InvalidInputError(`Order ${orderId} cannot be rejected from state ${current.rows[0]?.status}`);
     }
+
+    // A payment that never succeeded (gateway unavailable until retries ran out)
+    // is closed as FAILED, so no payment stays PENDING forever.
+    await tx.query(
+      `UPDATE payments SET status = 'FAILED', updated_at = now()
+        WHERE order_id = $1 AND status = 'PENDING'`,
+      [orderId],
+    );
 
     // Outbox row: written in the same transaction as the status change.
     const customerId = updated.rows[0].customer_id;
