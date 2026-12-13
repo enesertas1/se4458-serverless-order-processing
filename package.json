@@ -5,9 +5,11 @@
   "description": "Serverless order processing with AWS Step Functions, Lambda, EventBridge, S3 and RDS PostgreSQL (SE 4458 Assignment 3)",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "scripts": {
+    "test": "npm run test:unit && npm run test:db",
+    "test:unit": "node --test \"tests/unit/**/*.test.mjs\"",
     "test:db": "node tests/db/schema.test.mjs"
   },
   "devDependencies": {
