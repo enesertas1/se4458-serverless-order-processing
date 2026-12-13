@@ -155,3 +155,13 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# ---- Project specific ----
+# AWS SAM build output and local deploy config (may contain account/IP specific values)
+.aws-sam/
+samconfig.toml
+
+# Never commit AWS credentials or keys
+.aws/
+*.pem
+*credentials*
