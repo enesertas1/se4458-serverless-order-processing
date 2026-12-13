@@ -22,6 +22,17 @@ export const MAX_ITEMS = 50;
 export const MIN_QUANTITY = 1;
 export const MAX_QUANTITY = 100;
 
+// Rejection reasons stored in orders.rejection_reason and used as Fail state error names (D13).
+export const REJECTION_REASONS = Object.freeze({
+  INVALID_ORDER: 'INVALID_ORDER',
+  UNKNOWN_CUSTOMER: 'UNKNOWN_CUSTOMER',
+  CUSTOMER_BLOCKED: 'CUSTOMER_BLOCKED',
+  UNKNOWN_PRODUCT: 'UNKNOWN_PRODUCT',
+  OUT_OF_STOCK: 'OUT_OF_STOCK',
+  PAYMENT_DECLINED: 'PAYMENT_DECLINED',
+  PAYMENT_UNAVAILABLE: 'PAYMENT_UNAVAILABLE',
+});
+
 // Money rules, in integer cents.
 export const DISCOUNT_THRESHOLD_CENTS = 500_00; // discount when items subtotal is strictly greater than $500
 export const DISCOUNT_PERCENT = 10;

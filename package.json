@@ -8,9 +8,14 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "npm run test:unit && npm run test:db",
+    "test": "npm run test:unit && npm run test:integration && npm run test:db",
     "test:unit": "node --test \"tests/unit/**/*.test.mjs\"",
+    "test:integration": "node --test --test-concurrency=1 \"tests/integration/**/*.test.mjs\"",
     "test:db": "node tests/db/schema.test.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/rds-signer": "^3.1189.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3"
