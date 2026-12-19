@@ -11,7 +11,10 @@
     "test": "npm run test:unit && npm run test:integration && npm run test:db",
     "test:unit": "node --test \"tests/unit/**/*.test.mjs\"",
     "test:integration": "node --test --test-concurrency=1 \"tests/integration/**/*.test.mjs\"",
-    "test:db": "node tests/db/schema.test.mjs"
+    "test:db": "node tests/db/schema.test.mjs",
+    "db:setup": "node scripts/db-admin.mjs setup",
+    "db:reset": "node scripts/db-admin.mjs reset",
+    "db:show": "node scripts/db-admin.mjs show"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1189.0",
@@ -19,6 +22,8 @@
     "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@aws-sdk/client-cloudformation": "^3.1194.0",
+    "@aws-sdk/client-secrets-manager": "^3.1194.0",
     "@electric-sql/pglite": "^0.6.3",
     "jsonata": "^2.3.3"
   }

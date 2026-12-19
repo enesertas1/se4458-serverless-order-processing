@@ -56,17 +56,26 @@ assignment:
   - Each Lambda instance holds its own connection; a relational database has a connection limit (see D6).
   - DynamoDB would scale more transparently with Lambda concurrency; this trade-off is discussed in the architecture questions.
 
-### D4. Networking: private RDS, VPC-attached Lambdas, S3 gateway endpoint, no NAT
+### D4. Networking: dedicated VPC, VPC-attached Lambdas, S3 gateway endpoint, no NAT; database reachable only from the developer IP
 
-- **Scenario:** A Lambda outside a VPC cannot reach a private RDS instance, and a VPC-attached Lambda has no internet access.
+- **Scenario:**
+  - A Lambda outside a VPC cannot reach an RDS instance inside a VPC, and a VPC-attached Lambda has no internet access.
+  - Separately, the developer must reach the database twice: once to create the schema, users and sample data, and again in the demo to show the stored data. A fully private database cannot be reached from the developer's computer.
 - **Decision:**
-  - The RDS instance is private.
-  - Lambda functions that access the database run inside the VPC.
+  - The SAM template creates its own VPC, so `sam delete` removes everything and no default-VPC IDs are needed.
+  - Lambda functions that access the database run inside the VPC, without public IP addresses.
   - An **S3 gateway VPC endpoint** gives them access to S3.
   - **No NAT gateway** is used.
-- **Reason:** Payment and notification are simulated, so no function needs the public internet. The S3 gateway endpoint is free, while a NAT gateway has hourly and data charges. Having no internet egress also makes data exfiltration from a compromised function harder.
-- **Implementation:** VPC configuration, security groups and the gateway endpoint in the SAM template. The endpoint policy allows access to the project's buckets only.
-- **Limitations:** VPC-attached functions cannot call AWS services that need an interface endpoint (for example Secrets Manager) without additional cost. This is one of the reasons for D5.
+  - The database has a public endpoint, but its security group accepts connections only from the Lambda security group and from **one developer IP address** (template parameter `DeveloperCidr`). TLS is required.
+  - Administration runs from the developer's computer with `npm run db:setup | db:reset | db:show` (`scripts/db-admin.mjs`). The script reads the master password from Secrets Manager using temporary `aws login` credentials, so no password is stored on disk.
+- **Reason:**
+  - Payment and notification are simulated, so no function needs the public internet. The S3 gateway endpoint is free, while a NAT gateway has hourly and data charges. Having no internet egress also makes data exfiltration from a compromised function harder.
+  - Allowing the developer IP is the common approach for development and demo environments (we used the same approach with Azure Database for PostgreSQL in the midterm). It costs nothing extra and lets the demo show real tables.
+- **Alternative considered:** a fully private database administered by a Lambda inside the VPC. This needs a paid Secrets Manager interface endpoint, and the demo would show data only as JSON output. Rejected for the demo environment.
+- **Limitations / production note:**
+  - The database endpoint is visible on the internet, even though only one IP can connect. In production the database would have no public endpoint, and administrators would connect through a bastion host or AWS Systems Manager Session Manager.
+  - If the developer's IP changes (for example on another network), `DeveloperCidr` must be updated with a redeploy.
+  - VPC-attached functions cannot call AWS services that need an interface endpoint (for example Secrets Manager) without additional cost. This is one of the reasons for D5.
 
 ### D5. Database authentication: IAM database authentication
 
