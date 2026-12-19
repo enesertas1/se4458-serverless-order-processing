@@ -56,20 +56,19 @@ assignment:
   - Each Lambda instance holds its own connection; a relational database has a connection limit (see D6).
   - DynamoDB would scale more transparently with Lambda concurrency; this trade-off is discussed in the architecture questions.
 
-### D4. Networking: dedicated VPC, VPC-attached Lambdas, S3 gateway endpoint, no NAT; database reachable only from the developer IP
+### D4. Networking: dedicated VPC, only database Lambdas in the VPC, no NAT, no VPC endpoints; database reachable only from the developer IP
 
 - **Scenario:**
   - A Lambda outside a VPC cannot reach an RDS instance inside a VPC, and a VPC-attached Lambda has no internet access.
   - Separately, the developer must reach the database twice: once to create the schema, users and sample data, and again in the demo to show the stored data. A fully private database cannot be reached from the developer's computer.
 - **Decision:**
   - The SAM template creates its own VPC, so `sam delete` removes everything and no default-VPC IDs are needed.
-  - Lambda functions that access the database run inside the VPC, without public IP addresses.
-  - An **S3 gateway VPC endpoint** gives them access to S3.
-  - **No NAT gateway** is used.
+  - Only the Lambda functions that access the database run inside the VPC, without public IP addresses. `LoadOrder` (S3), `ValidateOrder` and `CalculateTotal` run outside the VPC. No function inside the VPC needs another AWS service, because IAM database tokens are signed locally. Therefore **no VPC endpoints** are needed. The earlier plan of an S3 gateway endpoint was dropped, because no function in the VPC reads S3.
+  - **No NAT gateway** is used. The subnets do have a route to an internet gateway, but only so that the developer IP can reach the database endpoint. Lambda network interfaces have no public IP, so the functions still have no internet access.
   - The database has a public endpoint, but its security group accepts connections only from the Lambda security group and from **one developer IP address** (template parameter `DeveloperCidr`). TLS is required.
   - Administration runs from the developer's computer with `npm run db:setup | db:reset | db:show` (`scripts/db-admin.mjs`). The script reads the master password from Secrets Manager using temporary `aws login` credentials, so no password is stored on disk.
 - **Reason:**
-  - Payment and notification are simulated, so no function needs the public internet. The S3 gateway endpoint is free, while a NAT gateway has hourly and data charges. Having no internet egress also makes data exfiltration from a compromised function harder.
+  - Payment and notification are simulated, so no function needs the public internet. A NAT gateway would add hourly and data charges for nothing. Having no internet egress also makes data exfiltration from a compromised function harder.
   - Allowing the developer IP is the common approach for development and demo environments (we used the same approach with Azure Database for PostgreSQL in the midterm). It costs nothing extra and lets the demo show real tables.
 - **Alternative considered:** a fully private database administered by a Lambda inside the VPC. This needs a paid Secrets Manager interface endpoint, and the demo would show data only as JSON output. Rejected for the demo environment.
 - **Limitations / production note:**
@@ -99,7 +98,7 @@ assignment:
 - **Scenario:** PostgreSQL accepts a limited number of connections (on the order of 80–100 on the smallest instance). Every concurrent Lambda instance opens its own connection.
 - **Decision:**
   1. Create the connection outside the handler and reuse it across invocations, with a pool size of 1 per Lambda instance.
-  2. Set **reserved concurrency** on the database-accessing functions so that the total number of connections can never exceed the database limit. Throttled invocations are retried by Step Functions (`Lambda.TooManyRequestsException` is in the Retry configuration).
+  2. Set **reserved concurrency** on the database-accessing functions so that the total number of connections can never exceed the database limit. Throttled invocations are retried by Step Functions (`Lambda.TooManyRequestsException` is in the Retry configuration). This is a template parameter (`ReservedConcurrencyPerFunction`, default 0 = off). New AWS accounts often start with a total concurrency limit of 10, and Lambda always keeps 10 unreserved, so nothing can be reserved until the account limit is raised. The value 5 is the intended setting once that is done (11 database functions × 5 = 55 connections at most).
   3. Add **RDS Proxy** (with end-to-end IAM authentication) as the last implementation stage, controlled by a template parameter.
 - **Reason:** At demo scale (about 10 functions, a few concurrent orders) we need roughly 15–25 connections, so there is no functional problem. At 100,000 orders/hour, connections would be exhausted; RDS Proxy pools many Lambda connections into a few database connections. Building without the proxy first keeps debugging simple.
 - **Implementation:** `src/shared/db.js` (connection reuse); `ReservedConcurrentExecutions` in the template; `UseRdsProxy` parameter.
@@ -113,7 +112,10 @@ assignment:
 - **Reason:**
   - Reproducible deployment (`sam build && sam deploy`) and complete cleanup (`sam delete`), which matters for the "remove resources after the demo" guideline.
   - The repository naturally contains the required artifacts: ASL JSON, EventBridge rule configuration, Scheduler configuration and deployment instructions.
-- **Limitations:** There is a learning curve; the template is built incrementally.
+- **Packaging:** each function is bundled with esbuild (`BuildMethod: esbuild`), so a function contains only the code it imports. The pure functions are about 4 KB; the database functions about 500 KB including `pg` and the AWS SDK signer.
+  - **Minification is disabled on purpose.** When minifying, esbuild renamed the error classes, so an error named `TransientDbError` arrived as `ec`. That would have silently broken every Retry and Catch rule. Error names are now written explicitly in `src/shared/errors.mjs`, and `tests/unit/errors.test.mjs` checks every error name used in the state machine against that file.
+  - `sam build` was run locally, and every bundled handler was loaded and invoked in isolation to prove its dependencies are bundled.
+- **Limitations:** There is a learning curve. esbuild must be installed on the build machine (`npm install -g esbuild`).
 
 ### D8. Region: eu-north-1 (Stockholm)
 
@@ -238,7 +240,7 @@ assignment:
   - On `products`, `order_app` may update **only** `stock_quantity` and `reserved_quantity`, so it **cannot change prices**.
   - `report_reader` can only `SELECT` from the view `v_order_report`. The view has no customer personal data.
 - The report file is written to S3 by the Step Functions S3 integration, not by the Lambda, so the reporting Lambda has no S3 permission at all.
-- There is no internet egress (no NAT), and an S3 endpoint policy limits access to the project buckets.
+- Database functions have no internet egress (no NAT, no public IP) and no route to any AWS service, so a compromised function cannot send data out.
 - No long-lived AWS access keys exist anywhere. The developer machine uses `aws login`, which issues temporary credentials that expire automatically.
 - The grants are verified by an automated test (`npm run test:db`). For example, `order_app` gets "permission denied" when it tries to change a price or delete an order.
 

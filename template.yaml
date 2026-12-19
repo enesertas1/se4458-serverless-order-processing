@@ -1,0 +1,937 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SE 4458 Assignment 3 - Serverless order processing with AWS Step Functions,
+  Lambda, EventBridge, EventBridge Scheduler, S3 and RDS for PostgreSQL.
+  Design decisions: docs/design-decisions.md
+
+# =============================================================================
+# Parameters: values chosen at deploy time (sam deploy --guided).
+# =============================================================================
+Parameters:
+  DeveloperCidr:
+    Type: String
+    Description: >
+      Your public IP address in CIDR form (e.g. 203.0.113.10/32). Only this address
+      (and the Lambda functions) can connect to the database (D4).
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/(3[0-2]|[12]?\d)$
+    ConstraintDescription: Must be an IPv4 CIDR such as 203.0.113.10/32
+  DatabaseName:
+    Type: String
+    Default: orders_db
+    Description: Name of the PostgreSQL database (db/users.sql refers to orders_db).
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: Smallest burstable instance class; enough for the demo.
+  ReservedConcurrencyPerFunction:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: >
+      Cap on concurrent instances of each database Lambda, so the total number of
+      database connections stays below the PostgreSQL limit (D6). 0 = no cap.
+      New accounts often have a total concurrency limit of 10, which leaves no room
+      to reserve concurrency; raise the account limit first, then set e.g. 5.
+  ReportScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+    Description: >
+      EventBridge Scheduler expression. Demo: rate(5 minutes).
+      Production (A10): cron(5 0 * * ? *) with ReportTimezone Europe/Istanbul.
+  ReportTimezone:
+    Type: String
+    Default: UTC
+    Description: Time zone used by the schedule expression.
+  ReportPeriodMinutes:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 1440
+    Description: Length of the reporting period. Demo 5, production 1440 (one day).
+  ReportUtcOffsetMinutes:
+    Type: Number
+    Default: 0
+    Description: UTC offset used to align report periods. Istanbul = 180.
+
+Conditions:
+  HasReservedConcurrency: !Not [!Equals [!Ref ReservedConcurrencyPerFunction, 0]]
+
+# =============================================================================
+# Settings shared by all functions.
+# =============================================================================
+Globals:
+  Function:
+    CodeUri: ./
+    Handler: index.handler
+    Runtime: nodejs24.x
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Timeout: 20
+    Tracing: Active
+    LoggingConfig:
+      LogFormat: JSON
+
+Resources:
+  # ===========================================================================
+  # Networking (D4): a dedicated VPC so that `sam delete` removes everything.
+  # Lambda functions get no public IP, so they cannot reach the internet even
+  # though the subnets have an internet gateway route (the gateway exists only
+  # so the developer IP can reach the database endpoint). No NAT gateway.
+  # Only database functions run in the VPC; LoadOrder (S3), ValidateOrder and
+  # CalculateTotal run outside it, so no VPC endpoints are needed.
+  # ===========================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-subnet-a
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-subnet-b
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref RouteTable
+
+  SubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref RouteTable
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Database Lambda functions (outbound only)
+      VpcId: !Ref Vpc
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL - only the Lambda functions and the developer IP
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: Lambda functions
+          IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+        - Description: Developer computer (db:setup, db:show)
+          IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref DeveloperCidr
+
+  # ===========================================================================
+  # Database (D3, D5): PostgreSQL with IAM database authentication.
+  # The master password is generated and stored by RDS in Secrets Manager
+  # (ManageMasterUserPassword); nobody types or stores it. TLS is enforced by
+  # default (rds.force_ssl = 1 on PostgreSQL 15+).
+  # DeletionPolicy Delete: `sam delete` removes it without a final snapshot,
+  # which is intended for a demo environment.
+  # ===========================================================================
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnets for the order database
+      SubnetIds:
+        - !Ref SubnetA
+        - !Ref SubnetB
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    DependsOn: InternetRoute
+    Properties:
+      Engine: postgres
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DatabaseName
+      MasterUsername: dbadmin
+      ManageMasterUserPassword: true
+      EnableIAMDatabaseAuthentication: true
+      PubliclyAccessible: true
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+
+  # ===========================================================================
+  # Storage. Orders and reports live in separate buckets, so a report can never
+  # trigger the order workflow (D15). Names are generated by CloudFormation.
+  # ===========================================================================
+  OrdersBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # ===========================================================================
+  # Lambda functions: one responsibility and one IAM role each (D14).
+  # Database functions may connect only as their own database user.
+  # ===========================================================================
+  LoadOrderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/load-order/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-load-order
+      Description: "Reads and parses the uploaded order file from S3"
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref OrdersBucket
+  RegisterOrderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/register-order/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-register-order
+      Description: "Records the order under its idempotency key, detects duplicates"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  ValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/validate-order/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-validate-order
+      Description: "Checks order format and field rules (no database access)"
+      Policies: []
+  CheckCustomerFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/check-customer/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-check-customer
+      Description: "Checks customer eligibility against the database"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  CheckItemFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/check-item/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-check-item
+      Description: "Checks one item's existence and availability (non-locking pre-check)"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  ReserveInventoryFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/reserve-inventory/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-reserve-inventory
+      Description: "Reserves stock for all items atomically and snapshots prices"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  CalculateTotalFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/calculate-total/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-calculate-total
+      Description: "Calculates subtotal, discount, delivery fee and total"
+      Policies: []
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/process-payment/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-process-payment
+      Description: "Simulated payment, idempotent per order"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  CheckPaymentStatusFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/check-payment-status/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-check-payment-status
+      Description: "Resolves an unknown payment outcome from the payment record"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  FinalizeOrderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/finalize-order/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-finalize-order
+      Description: "Commits stock, confirms the order, queues the notification"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  ReleaseInventoryFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/release-inventory/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-release-inventory
+      Description: "Compensation: releases reserved stock"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  RejectOrderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/reject-order/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-reject-order
+      Description: "Persists a rejection and queues the rejection notification"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  SendNotificationFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/send-notification/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-send-notification
+      Description: "Delivers the queued customer notification (simulated)"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: order_app
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/order_app
+  GenerateReportFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Target: es2022
+        Minify: false
+        Sourcemap: false
+        EntryPoints:
+          - src/functions/generate-report/index.mjs
+        External:
+          - pg-native
+        Banner:
+          - "js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);"
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-generate-report
+      Description: "Aggregates final orders of a reporting period (read-only role)"
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref SubnetA
+          - !Ref SubnetB
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrencyPerFunction, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_PORT: !GetAtt Database.Endpoint.Port
+          DB_NAME: !Ref DatabaseName
+          DB_USER: report_reader
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+      Policies:
+        - Statement:
+            - Sid: ConnectAsOwnDatabaseUserOnly
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/report_reader
+
+  # ===========================================================================
+  # Order processing workflow (D1: Standard). Started by EventBridge when an
+  # order file is uploaded to s3://<OrdersBucket>/orders/incoming/*.json (D15).
+  # ===========================================================================
+  OrderProcessingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/${AWS::StackName}-order-processing
+      RetentionInDays: 14
+
+  OrderProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub ${AWS::StackName}-order-processing
+      Type: STANDARD
+      DefinitionUri: statemachines/order-processing.asl.json
+      DefinitionSubstitutions:
+        LoadOrderFunctionArn: !GetAtt LoadOrderFunction.Arn
+        RegisterOrderFunctionArn: !GetAtt RegisterOrderFunction.Arn
+        ValidateOrderFunctionArn: !GetAtt ValidateOrderFunction.Arn
+        CheckCustomerFunctionArn: !GetAtt CheckCustomerFunction.Arn
+        CheckItemFunctionArn: !GetAtt CheckItemFunction.Arn
+        ReserveInventoryFunctionArn: !GetAtt ReserveInventoryFunction.Arn
+        CalculateTotalFunctionArn: !GetAtt CalculateTotalFunction.Arn
+        ProcessPaymentFunctionArn: !GetAtt ProcessPaymentFunction.Arn
+        CheckPaymentStatusFunctionArn: !GetAtt CheckPaymentStatusFunction.Arn
+        FinalizeOrderFunctionArn: !GetAtt FinalizeOrderFunction.Arn
+        ReleaseInventoryFunctionArn: !GetAtt ReleaseInventoryFunction.Arn
+        RejectOrderFunctionArn: !GetAtt RejectOrderFunction.Arn
+        SendNotificationFunctionArn: !GetAtt SendNotificationFunction.Arn
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt OrderProcessingLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref LoadOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RegisterOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckCustomerFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckItemFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ReserveInventoryFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CalculateTotalFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ProcessPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref CheckPaymentStatusFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref FinalizeOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ReleaseInventoryFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RejectOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SendNotificationFunction
+        - Statement:
+            - Sid: DeliverExecutionLogsToCloudWatch
+              Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: '*'
+      Events:
+        OrderFileUploaded:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.s3
+              detail-type:
+                - Object Created
+              detail:
+                bucket:
+                  name:
+                    - !Ref OrdersBucket
+                object:
+                  key:
+                    - wildcard: orders/incoming/*.json
+                  size:
+                    - numeric: ['>', 0]
+            RetryPolicy:
+              MaximumRetryAttempts: 10
+              MaximumEventAgeInSeconds: 3600
+            DeadLetterConfig:
+              Type: SQS
+
+  # ===========================================================================
+  # Reporting workflow (D2: Express). Started by EventBridge Scheduler; the
+  # scheduled time is passed in so the period is deterministic (A10).
+  # ===========================================================================
+  ReportingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/${AWS::StackName}-reporting
+      RetentionInDays: 14
+
+  ReportingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub ${AWS::StackName}-reporting
+      Type: EXPRESS
+      DefinitionUri: statemachines/reporting.asl.json
+      DefinitionSubstitutions:
+        GenerateReportFunctionArn: !GetAtt GenerateReportFunction.Arn
+        ReportsBucketName: !Ref ReportsBucket
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt ReportingLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref GenerateReportFunction
+        - Statement:
+            - Sid: WriteReportsOnly
+              Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub ${ReportsBucket.Arn}/reports/*
+        - Statement:
+            - Sid: DeliverExecutionLogsToCloudWatch
+              Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: '*'
+      Events:
+        ReportSchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub ${AWS::StackName}-report-schedule
+            ScheduleExpression: !Ref ReportScheduleExpression
+            ScheduleExpressionTimezone: !Ref ReportTimezone
+            Input: !Sub '{"scheduledTime": "<aws.scheduler.scheduled-time>", "periodMinutes": ${ReportPeriodMinutes}, "utcOffsetMinutes": ${ReportUtcOffsetMinutes}}'
+
+# =============================================================================
+# Outputs: read by scripts/db-admin.mjs and used in the test commands.
+# =============================================================================
+Outputs:
+  OrdersBucketName:
+    Description: Upload order files to s3://<this bucket>/orders/incoming/
+    Value: !Ref OrdersBucket
+  ReportsBucketName:
+    Description: Generated reports are stored under reports/
+    Value: !Ref ReportsBucket
+  OrderProcessingStateMachineArn:
+    Value: !Ref OrderProcessingStateMachine
+  ReportingStateMachineArn:
+    Value: !Ref ReportingStateMachine
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DbPort:
+    Value: !GetAtt Database.Endpoint.Port
+  DbName:
+    Value: !Ref DatabaseName
+  DbMasterSecretArn:
+    Description: Master credentials, managed by RDS (used only by scripts/db-admin.mjs)
+    Value: !GetAtt Database.MasterUserSecret.SecretArn

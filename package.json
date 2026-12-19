@@ -14,7 +14,8 @@
     "test:db": "node tests/db/schema.test.mjs",
     "db:setup": "node scripts/db-admin.mjs setup",
     "db:reset": "node scripts/db-admin.mjs reset",
-    "db:show": "node scripts/db-admin.mjs show"
+    "db:show": "node scripts/db-admin.mjs show",
+    "build": "sam build"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1189.0",
@@ -25,6 +26,7 @@
     "@aws-sdk/client-cloudformation": "^3.1194.0",
     "@aws-sdk/client-secrets-manager": "^3.1194.0",
     "@electric-sql/pglite": "^0.6.3",
+    "esbuild": "^0.28.2",
     "jsonata": "^2.3.3"
   }
 }
