@@ -27,7 +27,7 @@ assignment:
   - Payment retries with backoff may take longer than the 5-minute Express limit in a real system.
 - **Implementation:** `statemachines/order-processing.asl.json`, `Type: STANDARD` in the SAM template.
 - **Limitations:**
-  - Cost: Standard is billed per state transition ($0.025 per 1,000). At 100,000 orders/hour with ~20–25 transitions each, this is significantly more expensive than Express.
+  - Cost: Standard is billed per state transition ($0.025 per 1,000). At 100,000 orders/hour (the campaign peak in the assignment scenario), with roughly 20–25 transitions per order (an estimate, to be replaced by the count measured on the deployed workflow), this is significantly more expensive than Express.
   - Throughput: Standard has lower StartExecution and state-transition quotas than Express (see D8).
   - Execution history is limited to 25,000 events per execution (not a concern for normal order sizes).
   - A hybrid design (SQS buffer → Express sub-workflow for validation checks → Standard for payment/inventory) would be better at very large scale. Not implemented on purpose (YAGNI): at our scale it adds complexity without measurable benefit and would hide Choice/Parallel/Map execution details from the console.
@@ -93,18 +93,23 @@ assignment:
   - AWS recommends IAM authentication for fewer than ~200 new connections per second. Connection reuse (D6) keeps us far below that.
   - The master user cannot use IAM authentication: once `rds_iam` is granted, PostgreSQL forces IAM login for that user.
 
-### D6. Connection management: reuse, reserved concurrency, RDS Proxy as the final stage
+### D6. Connection management: connection reuse and reserved concurrency; RDS Proxy documented, not implemented
 
-- **Scenario:** PostgreSQL accepts a limited number of connections (on the order of 80–100 on the smallest instance). Every concurrent Lambda instance opens its own connection.
+- **Scenario:** PostgreSQL accepts a limited number of connections (on the order of 80–100 on the smallest instance; to be confirmed with `SHOW max_connections` after deployment). Every concurrent Lambda instance opens its own connection. Architecture question 2 asks how the database handles an increasing number of concurrent Lambda invocations.
 - **Decision:**
-  1. Create the connection outside the handler and reuse it across invocations, with a pool size of 1 per Lambda instance.
-  2. Set **reserved concurrency** on the database-accessing functions so that the total number of connections can never exceed the database limit. Throttled invocations are retried by Step Functions (`Lambda.TooManyRequestsException` is in the Retry configuration). This is a template parameter (`ReservedConcurrencyPerFunction`, default 0 = off). New AWS accounts often start with a total concurrency limit of 10, and Lambda always keeps 10 unreserved, so nothing can be reserved until the account limit is raised. The value 5 is the intended setting once that is done (11 database functions × 5 = 55 connections at most).
-  3. Add **RDS Proxy** (with end-to-end IAM authentication) as the last implementation stage, controlled by a template parameter.
-- **Reason:** At demo scale (about 10 functions, a few concurrent orders) we need roughly 15–25 connections, so there is no functional problem. At 100,000 orders/hour, connections would be exhausted; RDS Proxy pools many Lambda connections into a few database connections. Building without the proxy first keeps debugging simple.
-- **Implementation:** `src/shared/db.js` (connection reuse); `ReservedConcurrentExecutions` in the template; `UseRdsProxy` parameter.
+  1. **Connection reuse:** the connection is created outside the handler and reused across invocations, with a pool size of 1 per Lambda instance.
+  2. **Reserved concurrency:** a cap on concurrent instances of each database function, so the total number of connections can never exceed the database limit. Throttled invocations are retried by Step Functions (`Lambda.TooManyRequestsException` is in the Retry configuration).
+     - This is a template parameter (`ReservedConcurrencyPerFunction`, default 0 = off).
+     - New AWS accounts often start with a total concurrency limit of 10, and Lambda always keeps 10 unreserved, so nothing can be reserved until the account limit is raised (Service Quotas).
+     - The value 5 is the intended setting once that is done: 11 database functions × 5 = 55 connections at most.
+  3. **RDS Proxy is not implemented.** It is the documented next step for high volume.
+- **Reason:**
+  - At demo scale (a few concurrent orders) the system needs roughly 15–25 connections, far below the limit, so a proxy would add a component and an hourly cost without a measurable benefit.
+  - At the volume in the assignment scenario (up to 100,000 orders per hour during campaigns), many concurrent Lambda instances would exhaust the connections. RDS Proxy pools many Lambda connections into a few database connections, and it supports end-to-end IAM authentication, so D5 would not change.
+- **Implementation:** `src/shared/db.mjs` (connection reuse, `max: 1`); `ReservedConcurrentExecutions` in `template.yaml`.
 - **Limitations:**
-  - Reserved concurrency deliberately caps throughput (backpressure).
-  - RDS Proxy costs about $0.015 per vCPU-hour, with a minimum of 2 vCPUs.
+  - Reserved concurrency deliberately caps throughput (backpressure): during a burst, orders wait in Step Functions retries instead of overloading the database.
+  - RDS Proxy would cost about $0.015 per vCPU-hour, with a minimum of 2 vCPUs.
 
 ### D7. Infrastructure as code: AWS SAM; workflow definitions in separate ASL JSON files
 
@@ -125,7 +130,7 @@ assignment:
   - StartExecution token bucket: 800 with a refill of 150/s (large regions: 1,300 / 300/s).
   - State transitions: 800/s (large regions: 5,000/s).
 
-  100,000 orders/hour ≈ 28 orders/s ≈ 600–700 transitions/s, which is close to the 800/s limit. This is a concrete bottleneck discussed in the scalability answer.
+  100,000 orders/hour (assignment scenario) ≈ 28 orders/s. With the estimated 20–25 transitions per order (to be replaced by the measured count), this is about 600–700 transitions/s, close to the 800/s limit. This is a concrete bottleneck discussed in the scalability answer.
 - **Mitigations (not needed at demo scale):** request a quota increase (these are soft quotas), move to a large region, buffer with SQS, or move high-volume steps to Express (see D1).
 - **Limitations:** Quota values must be verified on the account's Service Quotas page once the account is active.
 
