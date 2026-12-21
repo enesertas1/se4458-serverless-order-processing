@@ -46,7 +46,7 @@
       "Arguments": {
         "Bucket": "${ReportsBucketName}",
         "Key": "{% $states.input.reportKey %}",
-        "Body": "{% $string($states.input.report) %}",
+        "Body": "{% $states.input.report %}",
         "ContentType": "application/json"
       },
       "Output": {

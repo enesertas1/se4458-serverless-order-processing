@@ -252,7 +252,11 @@ describe('reporting workflow (statemachines/reporting.asl.json)', () => {
         }
       },
       'aws-sdk:s3:putObject': async (args) => {
-        stored.set(args.Key, JSON.parse(args.Body));
+        // Observed on AWS: Step Functions JSON-serialises the Body argument. An object is
+        // written as JSON text; a string is written as a quoted JSON string literal, which
+        // is how the first deployed version produced double-encoded reports.
+        const written = JSON.stringify(args.Body);
+        stored.set(args.Key, JSON.parse(written));
         return { ETag: 'local' };
       },
     });
@@ -261,6 +265,7 @@ describe('reporting workflow (statemachines/reporting.asl.json)', () => {
     assert.equal(run.status, 'SUCCEEDED', run.cause);
     const report = stored.get('reports/5min/2026-12-14T12-05-00Z.json');
     assert.ok(report, 'report stored under the period key');
+    assert.equal(typeof report, 'object', 'report must be stored as a JSON object, not a JSON string');
     assert.equal(report.totalProcessedOrders, 3);
     assert.equal(report.successfulOrders, 1);
     assert.equal(report.rejectedOrders, 2);

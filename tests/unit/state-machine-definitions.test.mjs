@@ -72,6 +72,16 @@ describe('order-processing.asl.json', () => {
 
 describe('reporting.asl.json', () => {
   it('is structurally valid', () => checkMachine(load('reporting.asl.json')));
+
+  it('passes the report to S3 as an object (Step Functions serialises it once)', async () => {
+    // Observed on AWS: a Body that is already a string ($string(...)) is serialised again and
+    // lands in S3 as a quoted JSON string literal. Passing the object gives a plain JSON file.
+    const expr = load('reporting.asl.json').States.SaveReport.Arguments.Body.replace(/^\{%|%\}$/g, '');
+    const report = { totalProcessedOrders: 1, totalRevenue: '360.00' };
+    const body = await jsonata(expr).evaluate({}, { states: { input: { report } } });
+    assert.equal(typeof body, 'object');
+    assert.deepEqual(JSON.parse(JSON.stringify(body)), report);
+  });
 });
 
 describe('JSONata conditions used by EvaluateChecks', () => {

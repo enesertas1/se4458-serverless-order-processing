@@ -49,6 +49,25 @@ export async function reset(client, { log = console.log } = {}) {
   log('Sample data restored');
 }
 
+/**
+ * Change a product's current price (used by test T10). Only the master user can
+ * do this: the application user order_app has no UPDATE privilege on unit_price.
+ * Prices already stored on orders (order_items.unit_price_at_purchase) are not affected.
+ */
+export async function setPrice(client, productId, price, { log = console.log } = {}) {
+  if (!/^\d{1,8}(\.\d{1,2})?$/.test(String(price)) || Number(price) <= 0) {
+    throw new Error(`Invalid price: ${price} (use a positive amount such as 350.00)`);
+  }
+  const { rows } = await client.query(
+    `UPDATE products SET unit_price = $2, updated_at = now()
+      WHERE product_id = $1 RETURNING product_id, unit_price`,
+    [productId, price],
+  );
+  if (rows.length === 0) throw new Error(`Unknown product: ${productId}`);
+  log(`Price of ${rows[0].product_id} is now ${rows[0].unit_price}`);
+  return rows[0];
+}
+
 // What `show` displays, in this order. Each entry is one table in the output.
 export const VIEWS = {
   products: `SELECT product_id, name, unit_price, stock_quantity, reserved_quantity,

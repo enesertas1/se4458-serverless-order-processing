@@ -27,7 +27,7 @@ assignment:
   - Payment retries with backoff may take longer than the 5-minute Express limit in a real system.
 - **Implementation:** `statemachines/order-processing.asl.json`, `Type: STANDARD` in the SAM template.
 - **Limitations:**
-  - Cost: Standard is billed per state transition ($0.025 per 1,000). At 100,000 orders/hour (the campaign peak in the assignment scenario), with roughly 20–25 transitions per order (an estimate, to be replaced by the count measured on the deployed workflow), this is significantly more expensive than Express.
+  - Cost: Standard is billed per state transition ($0.025 per 1,000). Measured on the deployed workflow, a confirmed order enters 16 + (number of items) states, for example 18 for the two-item sample order ORD-1001. At 100,000 orders/hour (the campaign peak in the assignment scenario) that is about 1.8 million transitions per hour, roughly $45/hour at $0.025 per 1,000 transitions (to be checked against the current regional price). This is significantly more expensive than Express.
   - Throughput: Standard has lower StartExecution and state-transition quotas than Express (see D8).
   - Execution history is limited to 25,000 events per execution (not a concern for normal order sizes).
   - A hybrid design (SQS buffer → Express sub-workflow for validation checks → Standard for payment/inventory) would be better at very large scale. Not implemented on purpose (YAGNI): at our scale it adds complexity without measurable benefit and would hide Choice/Parallel/Map execution details from the console.
@@ -130,7 +130,7 @@ assignment:
   - StartExecution token bucket: 800 with a refill of 150/s (large regions: 1,300 / 300/s).
   - State transitions: 800/s (large regions: 5,000/s).
 
-  100,000 orders/hour (assignment scenario) ≈ 28 orders/s. With the estimated 20–25 transitions per order (to be replaced by the measured count), this is about 600–700 transitions/s, close to the 800/s limit. This is a concrete bottleneck discussed in the scalability answer.
+  100,000 orders/hour (assignment scenario) ≈ 28 orders/s. With the measured 16 + (items) transitions per confirmed order, this is about 500 transitions/s for two-item orders (about 62% of the 800/s limit) and about 590/s for five-item orders (about 74%). Bursts within the hour push it higher. This is a concrete bottleneck discussed in the scalability answer.
 - **Mitigations (not needed at demo scale):** request a quota increase (these are soft quotas), move to a large region, buffer with SQS, or move high-volume steps to Express (see D1).
 - **Limitations:** Quota values must be verified on the account's Service Quotas page once the account is active.
 

@@ -2,6 +2,7 @@
 //
 //   npm run db:setup              create schema + users (first time), load sample data
 //   npm run db:reset              remove all orders and restore sample data (before the demo)
+//   npm run db:price -- P200 350  change a product's current price (test T10)
 //   npm run db:show               print all tables
 //   npm run db:show -- orders     print selected tables (products, customers, orders,
 //                                 order_items, reservations, payments, notifications)
@@ -18,7 +19,7 @@
 // Environment (optional): STACK_NAME (default se4458-order-processing), AWS_REGION.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { printTables, reset, setup, show } from './db-admin-core.mjs';
+import { printTables, reset, setPrice, setup, show } from './db-admin-core.mjs';
 
 const STACK_NAME = process.env.STACK_NAME ?? 'se4458-order-processing';
 const REGION = process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'eu-north-1';
@@ -68,8 +69,8 @@ async function connect() {
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
-  if (!['setup', 'reset', 'show'].includes(command)) {
-    console.error('Usage: node scripts/db-admin.mjs <setup|reset|show> [table ...]');
+  if (!['setup', 'reset', 'show', 'price'].includes(command)) {
+    console.error('Usage: node scripts/db-admin.mjs <setup|reset|show [table ...]|price <productId> <price>>');
     process.exit(2);
   }
 
@@ -87,6 +88,7 @@ async function main() {
     if (command === 'setup') await setup(client);
     if (command === 'reset') await reset(client);
     if (command === 'show') printTables(await show(client, args.length ? args : undefined));
+    if (command === 'price') await setPrice(client, args[0], args[1]);
   } finally {
     await client.end();
   }

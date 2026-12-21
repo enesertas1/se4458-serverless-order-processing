@@ -15,6 +15,7 @@
     "db:setup": "node scripts/db-admin.mjs setup",
     "db:reset": "node scripts/db-admin.mjs reset",
     "db:show": "node scripts/db-admin.mjs show",
+    "db:price": "node scripts/db-admin.mjs price",
     "build": "sam build"
   },
   "dependencies": {

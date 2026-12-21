@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import { reset, setup, show } from '../../scripts/db-admin-core.mjs';
+import { reset, setPrice, setup, show } from '../../scripts/db-admin-core.mjs';
 
 let pg;
 let client;
@@ -51,5 +51,14 @@ describe('db-admin', () => {
   it('show rejects unknown table names', async () => {
     await setup(client, quiet);
     await assert.rejects(show(client, ['passwords']), /Unknown table/);
+  });
+
+  it('price changes the current price only, and rejects bad input', async () => {
+    await setup(client, quiet);
+    await setPrice(client, 'P200', '350.00', quiet);
+    const { products } = await show(client, ['products']);
+    assert.equal(products.find((p) => p.product_id === 'P200').unit_price, '350.00');
+    await assert.rejects(setPrice(client, 'P999', '1.00', quiet), /Unknown product/);
+    await assert.rejects(setPrice(client, 'P200', '-5', quiet), /Invalid price/);
   });
 });
