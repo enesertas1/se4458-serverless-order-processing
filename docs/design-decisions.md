@@ -10,8 +10,8 @@ assignment:
 - **Implementation** – where it is reflected in the system
 - **Limitations / consequences** – what we knowingly accept
 
-> Status: design phase complete. "Implementation" sections describe the planned
-> implementation and will be updated with concrete file references as code is written.
+> Status: implemented, deployed to AWS (`eu-north-1`) and tested (see README section 7).
+> The README summarises these entries in its "Business assumptions and design decisions" section.
 
 ---
 
@@ -27,7 +27,7 @@ assignment:
   - Payment retries with backoff may take longer than the 5-minute Express limit in a real system.
 - **Implementation:** `statemachines/order-processing.asl.json`, `Type: STANDARD` in the SAM template.
 - **Limitations:**
-  - Cost: Standard is billed per state transition ($0.025 per 1,000). Measured on the deployed workflow, a confirmed order enters 16 + (number of items) states, for example 18 for the two-item sample order ORD-1001. At 100,000 orders/hour (the campaign peak in the assignment scenario) that is about 1.8 million transitions per hour, roughly $45/hour at $0.025 per 1,000 transitions (to be checked against the current regional price). This is significantly more expensive than Express.
+  - Cost: Standard is billed per state transition ($0.025 per 1,000). Measured on the deployed workflow, a confirmed order enters 16 + (number of items) states, for example 18 for the two-item sample order ORD-1001. At 100,000 orders/hour (the campaign peak in the assignment scenario) that is about 1.8 million transitions per hour, about $45/hour at $0.000025 per transition, the eu-north-1 price confirmed with the AWS Price List API (`aws pricing get-products --service-code AmazonStates`). This is significantly more expensive than Express.
   - Throughput: Standard has lower StartExecution and state-transition quotas than Express (see D8).
   - Execution history is limited to 25,000 events per execution (not a concern for normal order sizes).
   - A hybrid design (SQS buffer → Express sub-workflow for validation checks → Standard for payment/inventory) would be better at very large scale. Not implemented on purpose (YAGNI): at our scale it adds complexity without measurable benefit and would hide Choice/Parallel/Map execution details from the console.
@@ -38,7 +38,7 @@ assignment:
 - **Decision:** The reporting workflow is an **Express** workflow.
 - **Reason:** It runs for a few seconds, has no external side effects except writing a report file, and is idempotent (the same period always produces the same report and overwrites the same S3 key). Therefore Express's at-least-once semantics are harmless and its per-execution pricing is cheaper. Choosing different types for the two workflows reflects their different requirements.
 - **Implementation:** `statemachines/reporting.asl.json`, `Type: EXPRESS`, logging level `ALL` to CloudWatch Logs.
-- **Limitations:** Express execution history is only available through CloudWatch Logs, which makes it slightly harder to inspect. If console visibility proves insufficient during the demo, the type can be switched to Standard with a one-line template change.
+- **Limitations:** Express keeps no execution history of its own; it comes from CloudWatch Logs (logging level `ALL`), from which the console also shows the executions and their graph. Without that logging there would be no history at all. If console visibility proves insufficient during the demo, the type can be switched to Standard with a one-line template change.
 
 ### D3. Database: Amazon RDS for PostgreSQL
 
@@ -95,7 +95,7 @@ assignment:
 
 ### D6. Connection management: connection reuse and reserved concurrency; RDS Proxy documented, not implemented
 
-- **Scenario:** PostgreSQL accepts a limited number of connections (on the order of 80–100 on the smallest instance; to be confirmed with `SHOW max_connections` after deployment). Every concurrent Lambda instance opens its own connection. Architecture question 2 asks how the database handles an increasing number of concurrent Lambda invocations.
+- **Scenario:** PostgreSQL accepts a limited number of connections. On RDS the default is `LEAST({DBInstanceClassMemory/9531392}, 5000)`, so a small instance allows few connections; the value of the deployed instance and the connections open per database user are printed by `npm run db:show -- settings`. Every concurrent Lambda instance opens its own connection. Architecture question 2 asks how the database handles an increasing number of concurrent Lambda invocations.
 - **Decision:**
   1. **Connection reuse:** the connection is created outside the handler and reused across invocations, with a pool size of 1 per Lambda instance.
   2. **Reserved concurrency:** a cap on concurrent instances of each database function, so the total number of connections can never exceed the database limit. Throttled invocations are retried by Step Functions (`Lambda.TooManyRequestsException` is in the Retry configuration).
@@ -104,12 +104,12 @@ assignment:
      - The value 5 is the intended setting once that is done: 11 database functions × 5 = 55 connections at most.
   3. **RDS Proxy is not implemented.** It is the documented next step for high volume.
 - **Reason:**
-  - At demo scale (a few concurrent orders) the system needs roughly 15–25 connections, far below the limit, so a proxy would add a component and an hourly cost without a measurable benefit.
+  - Each warm function instance holds at most one connection. At demo scale (one order at a time) only a few instances are warm, far below the limit, so a proxy would add a component and an hourly cost without a measurable benefit.
   - At the volume in the assignment scenario (up to 100,000 orders per hour during campaigns), many concurrent Lambda instances would exhaust the connections. RDS Proxy pools many Lambda connections into a few database connections, and it supports end-to-end IAM authentication, so D5 would not change.
 - **Implementation:** `src/shared/db.mjs` (connection reuse, `max: 1`); `ReservedConcurrentExecutions` in `template.yaml`.
 - **Limitations:**
   - Reserved concurrency deliberately caps throughput (backpressure): during a burst, orders wait in Step Functions retries instead of overloading the database.
-  - RDS Proxy would cost about $0.015 per vCPU-hour, with a minimum of 2 vCPUs.
+  - RDS Proxy would add an hourly charge for as long as it exists.
 
 ### D7. Infrastructure as code: AWS SAM; workflow definitions in separate ASL JSON files
 
@@ -130,9 +130,9 @@ assignment:
   - StartExecution token bucket: 800 with a refill of 150/s (large regions: 1,300 / 300/s).
   - State transitions: 800/s (large regions: 5,000/s).
 
-  100,000 orders/hour (assignment scenario) ≈ 28 orders/s. With the measured 16 + (items) transitions per confirmed order, this is about 500 transitions/s for two-item orders (about 62% of the 800/s limit) and about 590/s for five-item orders (about 74%). Bursts within the hour push it higher. This is a concrete bottleneck discussed in the scalability answer.
+  100,000 orders/hour (assignment scenario) ≈ 27.8 orders/s. With the measured 16 + (items) transitions per confirmed order, this is about 500 transitions/s for two-item orders (about 63% of the 800/s limit) and about 583/s for five-item orders (about 73%). Bursts within the hour push it higher. This is a concrete bottleneck discussed in the scalability answer.
 - **Mitigations (not needed at demo scale):** request a quota increase (these are soft quotas), move to a large region, buffer with SQS, or move high-volume steps to Express (see D1).
-- **Limitations:** Quota values must be verified on the account's Service Quotas page once the account is active.
+- **Limitations:** The values above are the documented defaults (Step Functions developer guide, "Service quotas"); the account's own values can be seen on the Service Quotas page.
 
 ### D9. Query language: JSONata
 
@@ -295,7 +295,7 @@ assignment:
   - The 10% discount applies when the **items subtotal is strictly greater than $500**. Exactly $500.00 does not qualify.
   - The discount is calculated on the items subtotal only.
   - The $15 express charge is added after the discount and is not discounted.
-  - All money calculations are done in integer cents; the database stores `NUMERIC(10,2)`.
+  - All money calculations are done in integer cents; the database stores `NUMERIC(10,2)`. The 10% discount is rounded half up to the cent.
 - **Example (ORD-1001):** 2 × $120 + $300 = $540 → −$54 → +$15 → **$501**.
 
 ### A4. Temporary vs permanent payment failure
@@ -330,6 +330,7 @@ assignment:
 ### A7. Notifications for rejected orders
 
 - **Decision:** Customers are notified for both confirmed and rejected orders. If the customer is unknown, the notification is `SKIPPED`.
+- **Limitations:** An order from an unknown customer is rejected without any message, because there is no address to send it to. The rejection is visible only in the database and in the report.
 
 ### A8. When is inventory updated?
 
@@ -343,6 +344,7 @@ assignment:
 ### A9. Concurrent access to the same product
 
 - **Decision:** See D10. Conditional updates in a transaction with sorted lock ordering. The earlier availability check in the Map state is a **non-locking pre-check** used only to fail fast; the reservation is the guarantee.
+- **Limitations:** The local tests run the two orders one after the other, because the embedded test database (PGlite) has one connection. Truly simultaneous requests rely on PostgreSQL row locking and were not load-tested.
 
 ### A10. Reporting period
 
@@ -357,10 +359,12 @@ assignment:
   - Duplicates never create rows.
   - Revenue is the sum of `total_amount` of `CONFIRMED` orders.
 - **Report location:** `s3://<reports-bucket>/reports/<period-type>/<period-end>.json`. A re-run overwrites the same object (idempotent).
+- **Limitations:** The daily production schedule is documented and configurable through the template parameters, but only the 5-minute demo schedule was run in this project.
 
 ### A11. No orders in the reporting period
 
 - **Decision:** The report is still generated, with zero values and `"noOrders": true`, as evidence that the scheduled job ran.
+- **Limitations:** With the 5-minute demo schedule this creates many small files (288 per day); the daily schedule creates one.
 
 ---
 

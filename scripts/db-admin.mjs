@@ -6,6 +6,7 @@
 //   npm run db:show               print all tables
 //   npm run db:show -- orders     print selected tables (products, customers, orders,
 //                                 order_items, reservations, payments, notifications)
+//   npm run db:show -- settings   print the connection limit and the open connections per user
 //
 // How it connects, without any password stored on disk or in the repository:
 //   1. Reads the deployed stack's outputs (database endpoint, master secret ARN)

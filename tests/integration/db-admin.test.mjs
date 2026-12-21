@@ -48,6 +48,15 @@ describe('db-admin', () => {
     assert.equal(products.find((p) => p.product_id === 'P100').stock_quantity, 50);
   });
 
+  it('settings shows the connection limit only when asked for', async () => {
+    await setup(client, quiet);
+    const { settings } = await show(client, ['settings']);
+    assert.ok(settings.some((r) => r.name === 'max_connections' && Number(r.setting) > 0));
+    const all = await show(client);
+    assert.equal('settings' in all, false);
+    assert.ok('products' in all && 'notifications' in all);
+  });
+
   it('show rejects unknown table names', async () => {
     await setup(client, quiet);
     await assert.rejects(show(client, ['passwords']), /Unknown table/);

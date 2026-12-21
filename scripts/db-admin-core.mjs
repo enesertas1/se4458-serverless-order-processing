@@ -82,10 +82,21 @@ export const VIEWS = {
   reservations: `SELECT order_id, status FROM inventory_reservations ORDER BY reserved_at DESC LIMIT 20`,
   payments: `SELECT order_id, amount, status, attempts, failure_reason FROM payments ORDER BY created_at DESC LIMIT 20`,
   notifications: `SELECT order_id, type, status, attempts FROM notifications ORDER BY created_at DESC LIMIT 20`,
+  // Not a table: the connection limit of the running server and the connections open right
+  // now, by database user (D6). Only printed when asked for.
+  settings: `SELECT name, setting FROM pg_settings
+              WHERE name IN ('max_connections', 'superuser_reserved_connections')
+             UNION ALL
+             SELECT 'connections_open_' || usename, count(*)::text FROM pg_stat_activity
+              WHERE backend_type = 'client backend' AND usename IS NOT NULL GROUP BY usename
+             ORDER BY 1`,
 };
 
-/** Returns { name: rows } for the requested views (all if none given). */
-export async function show(client, names = Object.keys(VIEWS)) {
+/** Views printed by a plain `db:show` (every table, not the server settings). */
+export const DEFAULT_VIEWS = Object.keys(VIEWS).filter((name) => name !== 'settings');
+
+/** Returns { name: rows } for the requested views (all tables if none given). */
+export async function show(client, names = DEFAULT_VIEWS) {
   const unknown = names.filter((n) => !VIEWS[n]);
   if (unknown.length) {
     throw new Error(`Unknown table(s): ${unknown.join(', ')}. Choose from: ${Object.keys(VIEWS).join(', ')}`);
