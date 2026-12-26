@@ -246,7 +246,7 @@ Why a relational database fits this system:
 - Reserving stock for all items of an order must be **all or nothing**. A transaction gives this directly.
 - The "last unit" problem is solved with one conditional `UPDATE` (see below), which needs no extra locking code.
 - Duplicate detection is a primary key plus `INSERT ... ON CONFLICT DO NOTHING`.
-- The report is a single `COUNT` / `SUM` query over a view.
+- The report needs only two short queries over one view: one `COUNT`/`SUM` query for the totals and revenue, and one `GROUP BY` for the rejection reasons.
 
 The price of this choice is connection management. Every Lambda instance opens its own
 connection, and a small instance accepts a limited number of them. Section 8.2 explains how the system
@@ -766,14 +766,15 @@ graph (T11 screenshots).
 **Why RDS for PostgreSQL (D3, section 4).** The data is relational (orders, items, products, customers) and the
 critical operations need transactions: all items of an order are reserved together or not at all, and the last unit can
 be given to only one order. In SQL these are one transaction and one conditional `UPDATE`. Duplicate detection is a
-primary key, and the report is a single `COUNT`/`SUM` query. DynamoDB could also do conditional writes and multi-item
+primary key, and the report is two short aggregate queries (`COUNT`/`SUM`, `GROUP BY`). DynamoDB could also do conditional writes and multi-item
 transactions, but the report would need an extra aggregation design, and the relational constraints would move into code.
 
 **How it handles more concurrent Lambda invocations (D6).** In this design every concurrently running Lambda instance
 that uses the database holds **one** connection (pool size 1), reused for all invocations of that instance. So the number
 of database connections grows with Lambda concurrency, and PostgreSQL has a fixed limit. RDS sets it from the instance
-memory, `LEAST({DBInstanceClassMemory/9531392}, 5000)`, so the small `db.t4g.micro` allows few connections; the value of
-the deployed instance and the connections open per user are printed by `npm run db:show -- settings`. What the
+memory, `LEAST({DBInstanceClassMemory/9531392}, 5000)`. On the deployed `db.t4g.micro` it is **79**, of which 3 are
+reserved for superusers (measured with `npm run db:show -- settings`, which also lists the connections open per user;
+RDS's own `rdsadmin` user held 2 of them at the time). What the
 implemented system does:
 
 - **Short transactions.** Every database step is one short transaction with `statement_timeout` 5 s and `lock_timeout` 3 s,
@@ -781,7 +782,8 @@ implemented system does:
 - **Retry instead of failure.** "Too many connections" (`53300`), deadlocks, serialization failures and lock timeouts become
   `TransientDbError`, which Step Functions retries with exponential backoff and jitter.
 - **A cap on connections (optional).** The template parameter `ReservedConcurrencyPerFunction` limits the instances of each
-  database function, for example 5 × 11 functions = 55 connections at most. Extra invocations are throttled and retried
+  database function, for example 5 × 11 functions = 55 connections at most, which stays below the 79 of the deployed
+  instance. Extra invocations are throttled and retried
   by Step Functions (`Lambda.TooManyRequestsException`), which turns overload into waiting (backpressure). It is off by
   default because new accounts can start with a low total Lambda concurrency that leaves nothing to reserve.
 
@@ -831,7 +833,7 @@ several database transactions. The likely bottlenecks, roughly in the order they
 3. **Lambda concurrency.** Every running execution needs a Lambda instance for its current step. The account's total
    concurrency limit (which can be low on new accounts) caps all functions together.
 4. **Database connections.** Each concurrent database Lambda instance holds a connection. Hundreds of them exceed
-   `max_connections` of a micro instance; orders then go through retries (8.2) and, at sustained load, fail.
+   the 79 connections of the deployed instance; orders then go through retries (8.2) and, at sustained load, fail.
 5. **Hot products.** If a campaign sells one product, all orders update the same row. Each transaction is short, but
    they run one after another on that row.
 6. **Cost.** About $45 per hour in state transitions alone (8.1).

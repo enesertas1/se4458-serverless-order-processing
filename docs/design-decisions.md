@@ -49,7 +49,7 @@ assignment:
   - ACID transactions allow all items of an order to be reserved atomically (all or nothing).
   - Concurrency control from the course (row locking, conditional updates) maps directly to SQL: `UPDATE ... WHERE stock_quantity - reserved_quantity >= $qty`.
   - Idempotency is enforced with a primary key and `INSERT ... ON CONFLICT DO NOTHING`.
-  - The report is a single aggregate SQL query (`COUNT`, `SUM`, `GROUP BY status`).
+  - The report needs only two short aggregate SQL queries over one view: totals and revenue (`COUNT`, `SUM`), and rejections by reason (`GROUP BY rejection_reason`).
 - **Implementation:** `db/schema.sql`, `db/seed.sql`, RDS instance in the SAM template.
 - **Limitations:**
   - RDS runs inside a VPC, so Lambda functions that use it must be attached to the VPC (see D4).
@@ -95,7 +95,7 @@ assignment:
 
 ### D6. Connection management: connection reuse and reserved concurrency; RDS Proxy documented, not implemented
 
-- **Scenario:** PostgreSQL accepts a limited number of connections. On RDS the default is `LEAST({DBInstanceClassMemory/9531392}, 5000)`, so a small instance allows few connections; the value of the deployed instance and the connections open per database user are printed by `npm run db:show -- settings`. Every concurrent Lambda instance opens its own connection. Architecture question 2 asks how the database handles an increasing number of concurrent Lambda invocations.
+- **Scenario:** PostgreSQL accepts a limited number of connections. On RDS the default is `LEAST({DBInstanceClassMemory/9531392}, 5000)`, so a small instance allows few connections. Measured on the deployed `db.t4g.micro` with `npm run db:show -- settings`: `max_connections` = 79, of which 3 are reserved for superusers (`superuser_reserved_connections`); RDS's own `rdsadmin` user held 2 at the time. Every concurrent Lambda instance opens its own connection. Architecture question 2 asks how the database handles an increasing number of concurrent Lambda invocations.
 - **Decision:**
   1. **Connection reuse:** the connection is created outside the handler and reused across invocations, with a pool size of 1 per Lambda instance.
   2. **Reserved concurrency:** a cap on concurrent instances of each database function, so the total number of connections can never exceed the database limit. Throttled invocations are retried by Step Functions (`Lambda.TooManyRequestsException` is in the Retry configuration).
