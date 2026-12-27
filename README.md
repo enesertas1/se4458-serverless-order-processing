@@ -639,6 +639,12 @@ aws s3 cp "s3://$r/reports/5min/<file name>" -
 | Traces | X-Ray (enabled for both workflows and all functions) |
 | Events that could not start a workflow | The SQS dead-letter queue created for the EventBridge rule |
 
+Example: searching the log group `/aws/lambda/se4458-order-processing-process-payment` for `"Payment failed"`
+(CloudWatch → Log groups → the group → Search all log streams) lists every failed payment attempt. The function logs each
+one as a JSON line with the `orderId` and the error name (for example `PaymentTemporaryError`, which is retried, or `PaymentPermanentError`, which
+rejects the order). The screenshot shows the attempts from the demonstration runs on 2026-12-26 and 2026-12-27:
+[CloudWatch search](docs/screenshots/cloudwatch-payment-failed.png).
+
 ### 6.7 Clean-up
 
 The assignment asks to disable scheduled triggers and remove unnecessary AWS resources after recording the
@@ -949,4 +955,6 @@ Each item is described in more detail in the section or decision named in bracke
 ## 10. Demonstration video
 
 As required, the video is submitted as a separate URL together with the repository URL and is not stored in this
-repository. Link: added after recording.
+repository.
+
+**Video:** https://drive.google.com/file/d/1T6rJtaqYZQOUIOlsmgoAsj9ZfZ4Top4m/view?usp=sharing
